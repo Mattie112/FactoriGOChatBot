@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestMain(m *testing.M) {
@@ -187,7 +189,59 @@ func Test_buildFactorioCommand(t *testing.T) {
 	}
 }
 
+func Test_splitForFactorio(t *testing.T) {
+	const prefix = "[Mattie]: "
+	tests := []struct {
+		name            string
+		message         string
+		achievementMode bool
+		wantParts       int
+		separator       string // What was removed between the parts
+	}{
+		{"short message", "hello world", true, 1, ""},
+		{"empty message", "", true, 1, ""},
+		{"longest message that fits", strings.Repeat("a", 958), true, 1, ""},
+		{"one byte too long", strings.Repeat("a", 959), true, 2, ""},
+		{"maximum Discord message", strings.TrimSpace(strings.Repeat("factory ", 250)), true, 3, " "},
+		{"no spaces", strings.Repeat("a", 2000), true, 3, ""},
+		{"only a space at the start", "a " + strings.Repeat("b", 1500), true, 2, ""},
+		// The limit falls on every possible position within a character of 3 bytes
+		{"multibyte characters", strings.Repeat("漢", 1000), true, 4, ""},
+		{"multibyte characters, 1 byte shifted", "a" + strings.Repeat("漢", 1000), true, 4, ""},
+		{"multibyte characters, 2 bytes shifted", "ab" + strings.Repeat("漢", 1000), true, 4, ""},
+		// Every quote takes 2 bytes because it has to be escaped
+		{"escaping counts", strings.Repeat("'", 900), false, 2, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parts := splitForFactorio(prefix, tt.message, tt.achievementMode)
+			if len(parts) != tt.wantParts {
+				t.Errorf("splitForFactorio() returned %d parts, want %d", len(parts), tt.wantParts)
+			}
+			if got := strings.Join(parts, tt.separator); got != tt.message {
+				t.Errorf("splitForFactorio() lost text: got %q, want %q", got, tt.message)
+			}
+			for _, part := range parts {
+				if length := len(buildFactorioCommand(prefix+part, tt.achievementMode)); length > maxRconCommandLength {
+					t.Errorf("command is %d bytes, the maximum is %d", length, maxRconCommandLength)
+				}
+				if !utf8.ValidString(part) {
+					t.Errorf("part contains half a character: %q", part)
+				}
+			}
+		})
+	}
+
+	t.Run("no room next to the prefix", func(t *testing.T) {
+		if parts := splitForFactorio(strings.Repeat("a", 2000), "test", true); !reflect.DeepEqual(parts, []string{"test"}) {
+			t.Errorf("splitForFactorio() = %q, want the message as is", parts)
+		}
+	})
+}
+
 func Test_forwardDiscordMessage(t *testing.T) {
+	config = botConfig{achievementMode: true}
+	longLine := strings.Repeat("a", 900)
 	tests := []struct {
 		name         string
 		content      string
@@ -198,6 +252,7 @@ func Test_forwardDiscordMessage(t *testing.T) {
 		{"multiline", "hello\n\nworld", []string{"[Mattie]: hello", "[Mattie]: world"}, nil},
 		{"command", "!online", []string{"[Mattie]: !online"}, []string{"!online"}},
 		{"nothing to send", "\n", nil, nil},
+		{"long line", longLine + " " + longLine, []string{"[Mattie]: " + longLine, "[Mattie]: " + longLine}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

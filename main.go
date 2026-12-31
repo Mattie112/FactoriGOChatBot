@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/bwmarrin/discordgo"
 	"github.com/forPelevin/gomoji"
-	"github.com/forewing/csgo-rcon"
 	"github.com/joho/godotenv"
 	"github.com/nxadm/tail"
 	"github.com/sirupsen/logrus"
@@ -14,11 +13,13 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -124,6 +125,7 @@ func main() {
 	for _, t := range tails {
 		_ = t.Stop()
 	}
+	_ = rconClient.Close()
 }
 
 func loadConfig() (botConfig, error) {
@@ -321,6 +323,32 @@ func buildFactorioCommand(message string, achievementMode bool) string {
 	return "/silent-command game.print('[color=#7289DA][Discord]" + luaStringEscaper.Replace(message) + "[/color]')"
 }
 
+// Split a message into parts that each fit in a single RCON command (including the prefix), preferably on a space
+func splitForFactorio(prefix string, message string, achievementMode bool) []string {
+	fits := func(part string) bool {
+		return len(buildFactorioCommand(prefix+part, achievementMode)) <= maxRconCommandLength
+	}
+
+	parts := make([]string, 0, 1)
+	for !fits(message) {
+		// Find the longest part that fits, without cutting a multibyte character in half
+		end := sort.Search(len(message), func(i int) bool { return !fits(message[:i+1]) })
+		for end > 0 && !utf8.RuneStart(message[end]) {
+			end--
+		}
+		if end == 0 {
+			break // There is no room for any text next to the prefix, so splitting does not help
+		}
+		// Do not split a word, unless that would leave a (very) short part
+		if space := strings.LastIndexByte(message[:end+1], ' '); space > end/2 {
+			end = space
+		}
+		parts = append(parts, message[:end])
+		message = strings.TrimLeft(message[end:], " ")
+	}
+	return append(parts, message)
+}
+
 func sendMessageToFactorio(rconClient RconClient) {
 	log.Debugf("Setting up message handler")
 	for message := range messagesToFactorio {
@@ -379,7 +407,10 @@ func forwardDiscordMessage(nick string, content string) {
 		if strings.HasPrefix(message, "!") {
 			commands <- message
 		}
-		messagesToFactorio <- fmt.Sprintf("[%s]: %s", nick, message)
+		prefix := fmt.Sprintf("[%s]: ", nick)
+		for _, part := range splitForFactorio(prefix, message, config.achievementMode) {
+			messagesToFactorio <- prefix + part
+		}
 	}
 }
 
@@ -459,9 +490,9 @@ func sendDiscordStatusUpdates(discord *discordgo.Session) {
 	}
 }
 
-func setUpRCON() *rcon.Client {
+func setUpRCON() *factorioRcon {
 	address := net.JoinHostPort(config.rconIp, strconv.Itoa(config.rconPort))
-	rconClient := rcon.New(address, config.rconPassword, time.Second*2)
+	rconClient := newFactorioRcon(address, config.rconPassword, rconTimeout)
 	updatePlayerCount(rconClient)
 	return rconClient
 }
