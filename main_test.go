@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"github.com/bwmarrin/discordgo"
 	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/mock"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -90,6 +94,13 @@ func Test_parseAndFormatMessage(t *testing.T) {
 		// Messages I want to ignore
 		{"GPS-hide", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: [gps=98,69]"}, ""},
 		{"GPS-show", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: [gps=98,69]", config: botConfig{sendGPSPing: true}}, ":map: | `Mattie`: [gps=98,69]"},
+		{"GPS-hide-surface", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: [gps=98.5,-69,vulcanus]"}, ""},
+		{"GPS-hide-with-text", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: biters at [gps=98,69] please help"}, ":speech_left: | `Mattie`: biters at please help"},
+		{"GPS-hide-text-after", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: [gps=98,69] help"}, ":speech_left: | `Mattie`: help"},
+		{"GPS-hide-multiple", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: [gps=98,69] [gps=1,2]"}, ""},
+		{"GPS-show-with-text", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: biters at [gps=98,69] help", config: botConfig{sendGPSPing: true}}, ":map: | `Mattie`: biters at [gps=98,69] help"},
+		{"GPS-not-a-location", args{message: "2022-04-14 19:41:54 [CHAT] Mattie: how does [gps= work?"}, ":speech_left: | `Mattie`: how does [gps= work?"},
+		{"GPS-message-loop", args{message: "2024-10-31 20:15:53 [CHAT] <server>: [color=#7289DA][Discord][Mattie]: [gps=98,69][/color]", config: botConfig{achievementMode: true, sendGPSPing: true}}, ""},
 		{"message-loop-issue-#28", args{message: "2024-10-31 20:15:53 [CHAT] <server>: [color=#7289DA][Discord][Mattie]: test123[/color]", config: botConfig{achievementMode: true}}, ""},
 		{"message-loop-issue-#37", args{message: "2024-10-31 20:15:53 [CHAT] <server>: [color=#7289DA][Discord]FactoriGO Chat Bot is online![/color]", config: botConfig{achievementMode: true}}, ""},
 		{"#43 join-", args{message: "2024-12-11 14:21:19 [JOIN] foo-bar joined the game", config: botConfig{sendJoinLeave: true}}, ":green_circle: | `foo-bar` joined the game!"},
@@ -121,7 +132,7 @@ func Test_parseAndFormatMessage_activity(t *testing.T) {
 		{"research finished", "[FactoriGOChatBot]: \"3229214 [RESEARCH_FINISHED:nuclear-power]\"", &discordgo.Activity{Type: discordgo.ActivityTypeListening, Name: "nuclear-power"}},
 		{"player died", "[FactoriGOChatBot]: \"2852569 [PLAYER_DIED:Mattie:locomotive:10:50]\"", &discordgo.Activity{Type: discordgo.ActivityTypeWatching, Name: "Mattie dying"}},
 		{"rocket launched", "[FactoriGOChatBot]: \"12393460 [ROCKET_LAUNCHED:1]\"", &discordgo.Activity{Type: discordgo.ActivityTypeWatching, Name: "a rocket launch"}},
-		{"rocket launched (not announced)", "[FactoriGOChatBot]: \"12393460 [ROCKET_LAUNCHED:11]\"", &discordgo.Activity{Type: discordgo.ActivityTypeWatching, Name: "a rocket launch"}},
+		{"rocket launched (not announced) has no activity", "[FactoriGOChatBot]: \"12393460 [ROCKET_LAUNCHED:11]\"", nil},
 		{"corrupt line has no activity", "[FactoriGOChatBot]: \"2852569 [PLAYER_DIED:", nil},
 	}
 	for _, tt := range tests {
@@ -148,6 +159,8 @@ func Test_parseDiscordMessage(t *testing.T) {
 		{"Grin", args{message: "😀"}, []string{"**grinning-face**"}},
 		{"Smile (but slightly)", args{message: "🙂"}, []string{"**slightly-smiling-face**"}},
 		{"Cool guy", args{message: "😎"}, []string{"**smiling-face-with-sunglasses**"}},
+		{"Text with digits", args{message: "I need 10 # * é 漢"}, []string{"I need 10 # * é 漢"}},
+		{"Emoji in text", args{message: "ok 👍🏽, thanks ❤️ 1️⃣"}, []string{"ok **thumbs-up-medium-skin-tone**, thanks **red-heart** **keycap-1**"}},
 		{"Multiline", args{message: "line 1\nline 2"}, []string{"line 1", "line 2"}},
 		{"Multiline with blank lines", args{message: "line 1\r\n\n  \nline 2\n"}, []string{"line 1", "line 2"}},
 		{"Empty", args{message: ""}, []string{}},
@@ -159,6 +172,16 @@ func Test_parseDiscordMessage(t *testing.T) {
 				t.Errorf("parseDiscordMessage() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// This used to depend on the (random) order in which the emoji were replaced
+func Test_parseDiscordMessage_combinedEmoji(t *testing.T) {
+	want := []string{"**family-man,-woman,-girl** **man** **woman**"}
+	for i := 0; i < 100; i++ {
+		if got := parseDiscordMessage("👨‍👩‍👧 👨 👩"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("parseDiscordMessage() = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -280,6 +303,40 @@ func Test_forwardDiscordMessage(t *testing.T) {
 	}
 }
 
+// The lines of messages that are received at the same time must not get mixed
+func Test_forwardDiscordMessage_concurrent(t *testing.T) {
+	const senders, lines = 5, 5
+	config = botConfig{achievementMode: true}
+	messagesToFactorio = make(chan string)
+
+	var wg sync.WaitGroup
+	for i := 0; i < senders; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			forwardDiscordMessage(fmt.Sprintf("sender%d", i), strings.Repeat("line\n", lines))
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(messagesToFactorio)
+	}()
+
+	var got []string
+	for message := range messagesToFactorio {
+		got = append(got, message)
+		time.Sleep(time.Millisecond) // Sending to Factorio takes some time, so all senders are waiting
+	}
+	if len(got) != senders*lines {
+		t.Fatalf("got %d lines, want %d", len(got), senders*lines)
+	}
+	for i, message := range got {
+		if first := got[i-i%lines]; message != first {
+			t.Fatalf("line %d is %q, expected another line of %q (all lines: %q)", i, message, first, got)
+		}
+	}
+}
+
 func Test_onReceiveDiscordMessage(t *testing.T) {
 	const channelId = "123"
 	newMessage := func(message discordgo.Message) *discordgo.MessageCreate {
@@ -292,6 +349,9 @@ func Test_onReceiveDiscordMessage(t *testing.T) {
 	}{
 		{"nickname", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user"}, Member: &discordgo.Member{Nick: "nick"}}), []string{"[nick]: hi"}},
 		{"no nickname", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user"}, Member: &discordgo.Member{}}), []string{"[user]: hi"}},
+		{"nickname wins from display name", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user", GlobalName: "Display Name"}, Member: &discordgo.Member{Nick: "nick"}}), []string{"[nick]: hi"}},
+		{"display name", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user", GlobalName: "Display Name"}, Member: &discordgo.Member{}}), []string{"[Display Name]: hi"}},
+		{"display name, no member", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user", GlobalName: "Display Name"}}), []string{"[Display Name]: hi"}},
 		// Used to crash the bot
 		{"no member", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi", Author: &discordgo.User{Username: "user"}}), []string{"[user]: hi"}},
 		{"no author", newMessage(discordgo.Message{ChannelID: channelId, Content: "hi"}), nil},
@@ -401,6 +461,104 @@ func Test_processLogLines(t *testing.T) {
 	case <-done:
 	case <-timeout:
 		t.Fatal("Timeout while waiting for processLogLines() to stop")
+	}
+}
+
+// The tail library gives up when it cannot read a file, the bot must not
+func Test_followLogFile(t *testing.T) {
+	for _, poll := range []bool{false, true} {
+		t.Run(fmt.Sprintf("poll=%t", poll), func(t *testing.T) {
+			config = botConfig{pollLog: poll}
+			messagesToDiscord = make(chan string, 1000)
+			originalLog := log
+			defer func() { log = originalLog }()
+			var logged *logrustest.Hook
+			log, logged = logrustest.NewNullLogger()
+
+			filename := filepath.Join(t.TempDir(), "console.log")
+			if err := os.WriteFile(filename, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			tailFile, err := tailLogFile(filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				followLogFile(ctx, tailFile, 10*time.Millisecond)
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("Timeout while waiting for followLogFile() to stop")
+				}
+			}()
+
+			// The file is opened in the background, so keep writing lines until one is picked up
+			waitForMessage := func(text string) {
+				t.Helper()
+				timeout := time.After(10 * time.Second)
+				for {
+					f, err := os.OpenFile(filename, os.O_APPEND|os.O_WRONLY, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = f.WriteString("2022-02-01 15:31:30 [CHAT] Mattie: " + text + "\n")
+					_ = f.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					select {
+					case got := <-messagesToDiscord:
+						if got == ":speech_left: | `Mattie`: "+text {
+							return
+						}
+					case <-timeout:
+						t.Fatalf("Timeout while waiting for %q", text)
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+			}
+			waitForMessage("before")
+
+			// Rotate the log, but nobody is allowed to read the new file (yet)
+			if err := os.Rename(filename, filename+".1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filename, nil, 0); err != nil {
+				t.Fatal(err)
+			}
+			if f, err := os.Open(filename); err == nil {
+				_ = f.Close()
+				t.Skip("This user can read every file (root?), so the tail library will not give up")
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if entry := logged.LastEntry(); entry != nil && entry.Level == logrus.ErrorLevel {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("Timeout while waiting for an error in the log")
+				}
+			}
+
+			if err := os.Chmod(filename, 0644); err != nil {
+				t.Fatal(err)
+			}
+			waitForMessage("after")
+		})
+	}
+}
+
+func Test_tailLogFile_directory(t *testing.T) {
+	for _, poll := range []bool{false, true} {
+		config = botConfig{pollLog: poll}
+		if _, err := tailLogFile(t.TempDir()); err == nil {
+			t.Errorf("tailLogFile() expected an error for a directory (poll=%t)", poll)
+		}
 	}
 }
 
@@ -544,6 +702,7 @@ func Test_handleCommands(t *testing.T) {
 		want        string
 	}{
 		{"online", "!online", "/players online count", "Online players (3):", nil, "3 players online"},
+		{"online error", "!online", "/players online count", "", errors.New("connection refused"), "Unknown"},
 		{"seed", "!seed", "/seed", "1234567890\n", nil, "1234567890"},
 		{"evolution", "!evolution", "/evolution", "Evolution factor: 0.5", nil, "Evolution factor: 0.5"},
 		{"evolution error", "!evolution", "/evolution", "", errors.New("connection refused"), "Unknown"},
@@ -565,6 +724,7 @@ func Test_handleCommands(t *testing.T) {
 			commands <- tt.command
 			close(commands)
 			<-done
+			close(messagesToDiscord) // Without an answer the test must fail, not hang
 
 			if got := <-messagesToDiscord; got != tt.want {
 				t.Errorf("handleCommands() = '%v', want '%v'", got, tt.want)

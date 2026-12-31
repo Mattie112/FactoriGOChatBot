@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/bwmarrin/discordgo"
@@ -16,11 +17,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+// How long to wait before trying to open a log file again
+const logRetryInterval = 5 * time.Second
 
 var (
 	// The logger always exists (so nothing can hit a nil logger), main() replaces it with a configured one
@@ -35,6 +40,8 @@ var (
 	// BUILDTIME These can be injected at build time: -ldflags "-X main.VERSION=dev -X main.BUILDTIME=201610251410"
 	BUILDTIME = "Undefined"
 	config    botConfig
+	// Discord messages are handled concurrently, this keeps the lines of one message together
+	forwardMutex sync.Mutex
 )
 
 var (
@@ -48,6 +55,8 @@ var (
 	reModEntry = regexp.MustCompile(`\[([A-Z_]+):([^\]]*)]`)
 	// "Online players (3):"
 	rePlayersOnline = regexp.MustCompile(`\((\d+)\)`)
+	// Location (= map ping), these can also be part of a normal chat message: "[gps=98,69]" / "[gps=98,69,vulcanus]"
+	reGPS = regexp.MustCompile(`\s*\[gps=[^\]]*]`)
 	// Custom Discord emoji: <:name:id> or <a:name:id>
 	reCustomEmoji = regexp.MustCompile(`<a?:(\w+):\d+>`)
 
@@ -94,8 +103,10 @@ func main() {
 	rconClient := setUpRCON()
 
 	// Setup file watchers
+	logContext, stopFollowingLogs := context.WithCancel(context.Background())
+	defer stopFollowingLogs()
 	for _, t := range tails {
-		go processLogLines(t)
+		go followLogFile(logContext, t, logRetryInterval)
 	}
 
 	// Start functions that handle the dataflow
@@ -122,9 +133,7 @@ func main() {
 	log.Info("Shutting down")
 	close(periodicTasks)
 	_ = discord.Close()
-	for _, t := range tails {
-		_ = t.Stop()
-	}
+	stopFollowingLogs()
 	_ = rconClient.Close()
 }
 
@@ -186,17 +195,20 @@ func parseAndFormatMessage(message string) (string, *discordgo.Activity) {
 		}
 		name, messageContent := match[1], match[2]
 
-		// Ignore GPS (= map pings)
-		if strings.Contains(messageContent, "[gps=") {
-			if config.sendGPSPing {
-				return fmt.Sprintf(":map: | %s: %s", inlineCode(name), messageContent), nil
-			}
-			return "", nil
-		}
-
 		// When using achievement mode, ignore all messages from the server to prevent a message-loop
 		if config.achievementMode && strings.HasPrefix(name, "<server>") {
 			return "", nil
+		}
+
+		if reGPS.MatchString(messageContent) {
+			if config.sendGPSPing {
+				return fmt.Sprintf(":map: | %s: %s", inlineCode(name), messageContent), nil
+			}
+			// Only hide the location, somebody can also type a message next to it
+			messageContent = strings.TrimSpace(reGPS.ReplaceAllString(messageContent, ""))
+			if messageContent == "" {
+				return "", nil
+			}
 		}
 
 		return fmt.Sprintf(":speech_left: | %s: %s", inlineCode(name), messageContent), nil
@@ -275,7 +287,6 @@ func parseModLogEntries(message string) (string, *discordgo.Activity) {
 		if err != nil {
 			return "", nil
 		}
-		activity := newActivity(discordgo.ActivityTypeWatching, "a rocket launch")
 
 		// By default only announce the "special" launches: the first 5, every 10th up to 100 and every 100th after that
 		announce := config.allRocketLaunches ||
@@ -283,9 +294,11 @@ func parseModLogEntries(message string) (string, *discordgo.Activity) {
 			(launchAmount >= 10 && launchAmount < 100 && launchAmount%10 == 0) ||
 			(launchAmount >= 100 && launchAmount%100 == 0)
 		if !announce {
-			return "", activity
+			// Also keep the status as is: a big factory launches a lot of rockets and Discord limits the status updates
+			return "", nil
 		}
-		return fmt.Sprintf(":rocket: :rocket: :rocket: A rocket has been launched! (%d times)", launchAmount), activity
+		return fmt.Sprintf(":rocket: :rocket: :rocket: A rocket has been launched! (%d times)", launchAmount),
+			newActivity(discordgo.ActivityTypeWatching, "a rocket launch")
 	default:
 		log.WithField("message", message).Debug("Could not parse message from mod, ignoring")
 		return "", nil
@@ -383,8 +396,9 @@ func onReceiveDiscordMessage(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
-	// Member is not set for every message (e.g. webhooks), so fall back to the username
-	nick := m.Author.Username
+	// Use the name Discord shows: the nickname on this server or else the display name of the account.
+	// Member is not set for every message (and does not contain the user), so do not use Member.DisplayName().
+	nick := m.Author.DisplayName()
 	if m.Member != nil && m.Member.Nick != "" {
 		nick = m.Member.Nick
 	}
@@ -400,6 +414,9 @@ func onReceiveDiscordMessage(s *discordgo.Session, m *discordgo.MessageCreate) {
 
 // Send a Discord message away! (to Factorio, and to the command handler if it is a command)
 func forwardDiscordMessage(nick string, content string) {
+	forwardMutex.Lock()
+	defer forwardMutex.Unlock()
+
 	// Parse message (and handle multilines)
 	messages := parseDiscordMessage(content)
 	log.WithFields(logrus.Fields{"messages": messages}).Debugf("Sending Discord message to output channel")
@@ -416,12 +433,10 @@ func forwardDiscordMessage(nick string, content string) {
 
 // Convert a Discord message to lines Factorio can show, empty lines are dropped
 func parseDiscordMessage(message string) []string {
-	if gomoji.ContainsEmoji(message) {
-		res := gomoji.FindAll(message)
-		for _, emoji := range res {
-			message = strings.ReplaceAll(message, emoji.Character, "**"+emoji.Slug+"**")
-		}
-	}
+	// An emoji can be a combination of other emoji (e.g. a family), so do not replace them one by one
+	message = gomoji.ReplaceEmojisWithFunc(message, func(emoji gomoji.Emoji) string {
+		return "**" + emoji.Slug + "**"
+	})
 	message = reCustomEmoji.ReplaceAllString(message, ":$1:")
 
 	messages := make([]string, 0, 1)
@@ -436,6 +451,10 @@ func parseDiscordMessage(message string) []string {
 
 // Start following a log file, only lines written from now on are reported
 func tailLogFile(filename string) (*tail.Tail, error) {
+	// The tail library accepts a directory, but then never reports a line (or an error)
+	if info, err := os.Stat(filename); err == nil && info.IsDir() {
+		return nil, errors.New("this is a directory instead of a file (Docker creates one if the file you mount does not exist)")
+	}
 	return tail.TailFile(filename, tail.Config{
 		Follow:    true,
 		ReOpen:    true,
@@ -445,6 +464,38 @@ func tailLogFile(filename string) (*tail.Tail, error) {
 		// Wait for the newline, otherwise a line that is still being written is delivered in (unparsable) pieces
 		CompleteLines: true,
 	})
+}
+
+// Process a log file until the context is cancelled. The tail library gives up when it cannot read the file (e.g. no
+// permission right after a rotation), in that case keep trying to open it again.
+func followLogFile(ctx context.Context, tailFile *tail.Tail, retryInterval time.Duration) {
+	logger := log.WithField("file", tailFile.Filename)
+	for {
+		cancelStop := context.AfterFunc(ctx, func() { tailFile.Kill(nil) })
+		processLogLines(tailFile)
+		cancelStop()
+		err := tailFile.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		logger.WithError(err).Error("Cannot read the log file anymore, trying to open it again")
+
+		for reopened := false; !reopened; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryInterval):
+			}
+			// Only new lines are reported (like on startup), so nothing is posted twice
+			newTail, err := tailLogFile(tailFile.Filename)
+			if err != nil {
+				logger.WithError(err).Debug("Still cannot open the log file")
+				continue
+			}
+			tailFile, reopened = newTail, true
+		}
+		logger.Info("Opened the log file again")
+	}
 }
 
 // Read new lines from a log file and put the parsed messages on our output channels
@@ -568,10 +619,11 @@ func handleCommands(rconClient RconClient) {
 	for command := range commands {
 		switch command {
 		case "!online":
-			playersOnline, err := getPlayersOnlineFromFactorio(rconClient)
-			if err == nil {
-				messagesToDiscord <- strconv.Itoa(playersOnline) + " players online"
+			msg := "Unknown"
+			if playersOnline, err := getPlayersOnlineFromFactorio(rconClient); err == nil {
+				msg = strconv.Itoa(playersOnline) + " players online"
 			}
+			messagesToDiscord <- msg
 		case "!seed":
 			messagesToDiscord <- getSeedFromFactorio(rconClient)
 		case "!evolution":

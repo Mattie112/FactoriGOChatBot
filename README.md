@@ -75,10 +75,11 @@ MOD_LOG=C:\Users\xx\AppData\Roaming\Factorio\script-output\factorigo-chat-bot\fa
 POLL_LOG=false # If this is set, logs will be polled instead of using inotify. This may be required with docker depending on your storage setup
 ALL_ROCKET_LAUNCHES=false # By default it will say only some rocket launches (1, 10, 100 etc). If you want to see all set this to true
 ACHIEVEMENT_MODE=true # Set `false` for nicer text-layout (and possible some special commands in the future), we need to execute commands `/silent-command game.print(...)`. THIS WILL DISABLE ACHIEVEMENTS.
-SEND_GPS_PING=false # If this is set, the bot will send all GPS/Location pings to Discord
+SEND_GPS_PING=false # If this is set, the bot will send all GPS/Location pings to Discord. Otherwise pings are ignored and locations are removed from chat messages
 SEND_JOIN_LEAVE=true # Set to false if you don't want join/leave events to be send to Discord
 ```
-When using docker: don't forget to also mount/bind the log-files to your container.  
+When using docker: don't forget to also mount/bind the log-files to your container. Make sure these files exist before you
+start the container, otherwise Docker creates a directory with that name and the bot will not start.
 
 ## Achievements
 (See config options above)
@@ -88,6 +89,21 @@ Nicer layout: not compabitle with achivements
 
 Default layout (and commands disabled): compatible with achievements
 ![Achievements](./docs/imgs/achievement_on.png)
+
+With `ACHIEVEMENT_MODE=false`, Factorio does not run the first command on a save: it only warns that commands disable
+achievements. So the first message from Discord (usually "FactoriGO Chat Bot is online!") is not shown in the game, all
+messages after that are. This happens once per save, as long as the game has been saved afterwards.
+
+## Commands
+
+You can use these commands in the Discord channel of the bot:
+
+- `!online`: the number of players that are online
+- `!seed`: the seed of the map
+- `!evolution`: the evolution factor of the enemies
+- `ping`: the bot replies with "Pong!", to check if it is running (this is not sent to Factorio)
+
+The bot replies with "Unknown" when it cannot reach Factorio.
 
 ## Installation
 
