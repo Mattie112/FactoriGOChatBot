@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/bwmarrin/discordgo"
 	"github.com/forPelevin/gomoji"
-	"github.com/forewing/csgo-rcon"
 	"github.com/joho/godotenv"
 	"github.com/nxadm/tail"
 	"github.com/sirupsen/logrus"
@@ -91,6 +90,7 @@ func main() {
 
 	discord := setUpDiscord()
 	rconClient := setUpRCON()
+	defer rconClient.Close()
 
 	// Setup file watchers
 	for _, t := range tails {
@@ -459,9 +459,9 @@ func sendDiscordStatusUpdates(discord *discordgo.Session) {
 	}
 }
 
-func setUpRCON() *rcon.Client {
+func setUpRCON() *factorioRCON {
 	address := net.JoinHostPort(config.rconIp, strconv.Itoa(config.rconPort))
-	rconClient := rcon.New(address, config.rconPassword, time.Second*2)
+	rconClient := newFactorioRCON(address, config.rconPassword, 2*time.Second)
 	updatePlayerCount(rconClient)
 	return rconClient
 }
