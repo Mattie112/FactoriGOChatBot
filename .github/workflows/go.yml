@@ -57,6 +57,11 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     needs: test
+    # Used by the pr-comment job to link the binaries
+    outputs:
+      unix-url: ${{ steps.upload-unix.outputs.artifact-url }}
+      unix-arm64-url: ${{ steps.upload-unix-arm64.outputs.artifact-url }}
+      windows-url: ${{ steps.upload-windows.outputs.artifact-url }}
     env:
       # Images are pushed for version tags (vX.Y.Z + latest) and for pull requests from this
       # repository (pr-N). Forks and Dependabot have no access to the Docker Hub secrets, so
@@ -99,6 +104,7 @@ jobs:
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -v -trimpath -ldflags "$LDFLAGS" -o bin/factorigo-chat-bot.exe
 
       - name: Upload Unix binary
+        id: upload-unix
         uses: actions/upload-artifact@v7
         with:
           name: factorigo-chat-bot-unix
@@ -106,6 +112,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Unix (arm64) binary
+        id: upload-unix-arm64
         uses: actions/upload-artifact@v7
         with:
           name: factorigo-chat-bot-unix-arm64
@@ -113,6 +120,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows binary
+        id: upload-windows
         uses: actions/upload-artifact@v7
         with:
           name: factorigo-chat-bot-windows
@@ -151,6 +159,63 @@ jobs:
           push: ${{ env.PUSH_IMAGE == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  # Places one comment on the pull request with links to the test build, and updates it on every push
+  pr-comment:
+    name: Link the build from the PR
+    needs: build
+    # Same condition as PUSH_IMAGE: forks and Dependabot get a read-only token (and no image is pushed for them)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Create or update the comment
+        uses: actions/github-script@v9
+        # Values are passed through the environment so they can never be executed as part of the script
+        env:
+          UNIX_URL: ${{ needs.build.outputs.unix-url }}
+          UNIX_ARM64_URL: ${{ needs.build.outputs.unix-arm64-url }}
+          WINDOWS_URL: ${{ needs.build.outputs.windows-url }}
+          IMAGE: ${{ env.DOCKER_IMAGE }}:pr-${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const marker = '<!-- pr-test-build -->';
+            const { UNIX_URL, UNIX_ARM64_URL, WINDOWS_URL, IMAGE, SHA, RUN_URL } = process.env;
+            const body = [
+              marker,
+              '### Test build',
+              '',
+              `Built from ${SHA.slice(0, 7)} ([run](${RUN_URL})).`,
+              '',
+              `- [Linux (amd64)](${UNIX_URL})`,
+              `- [Linux (arm64)](${UNIX_ARM64_URL})`,
+              `- [Windows](${WINDOWS_URL})`,
+              '',
+              'Or with Docker (amd64 and arm64):',
+              '',
+              '```',
+              `docker pull ${IMAGE}`,
+              '```',
+              '',
+              'The binaries are zipped and downloading them needs a GitHub login. On Linux, run `chmod +x factorigo-chat-bot` after unzipping.',
+              'This comment is updated on every push.',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(
+              github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(
+              c => c.user?.type === 'Bot' && c.body?.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment(
+                { owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment(
+                { owner, repo, issue_number, body });
+            }
 
   release:
     name: Release
