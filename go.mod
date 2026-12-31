@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/forPelevin/gomoji v1.4.1
-	github.com/forewing/csgo-rcon v1.3.0
+	github.com/gorcon/rcon v1.4.0
 	github.com/joho/godotenv v1.5.1
 	github.com/nxadm/tail v1.4.11
 	github.com/sirupsen/logrus v1.10.2
